@@ -1,0 +1,16 @@
+# logs pulled from the device or Harvest Files (may contain identifiers)
+*.log
+logs/
+run*/
+# board state files copied back for debugging
+cfg.json
+run.json
+boots.json
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/

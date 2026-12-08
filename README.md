@@ -1,0 +1,94 @@
+# cellular-radio-meter-micropython
+
+MicroCat.1U (RP2350B + SIMCom SIM7672JP、MicroPython) で動く LTE の電波測定デバイスです。
+国内 3 キャリア (KDDI / docomo / SoftBank) を一定時間ごとに手動で固定しながら RSRP / RSRQ / RSSI を計測し、SORACOM Harvest Data と Harvest Files に記録します。
+
+## ハードウェア
+
+今回は、メカトラックス株式会社の [MicroCat.1U](https://mechatrax.com/products/microcat1/) (LTE Cat.1 bis、外部アンテナ対応モデル) を使いました。
+動作を確認したのは MicroCat.1U だけです。アンテナ内蔵の MicroCat.1 でも動く想定ですが、試していません。
+
+ボードの使い方とファームウェアは [mechatrax/microcat1](https://github.com/mechatrax/microcat1) を参照してください。
+
+> このリポジトリはソラコム社員による実験的なプロジェクトで、メカトラックス株式会社のサポート対象ではありません。このコードについてのご質問は、このリポジトリの Issue にお寄せください。
+
+## できること
+
+- **キャリア巡回**: 1 枠 (既定 60 分) ごとに `AT+COPS=1,2,"<PLMN>",7` でキャリアを固定し、KDDI → docomo → SoftBank の順で回ります。登録に失敗したら段階的な間隔で再試行します (既定: 15 秒 ×8 → 3 分休止 → 30 秒 ×8 → 6 分休止 → 60 秒 ×8 → 12 分休止 → 120 秒 ×5 → 24 分休止)。
+- **計測**: PPP を切った状態で `AT+CPSI?` などを読み、既定 120 秒ごとに 1 件記録します。
+- **送信**: 枠の終わりにまとめて Harvest Data (計測値・イベント) と Harvest Files (テキストログ) に送ります。
+- **遠隔設定**: SIM タグ `rr_cfg` に書いた設定を、メタデータサービス経由で読み取って反映します。詳しくは [docs/remote-config.md](docs/remote-config.md) を参照してください。
+- **止まらないための仕組み**: ウォッチドッグ (8 秒)、再起動後の予定の引き継ぎ、時計のずれの補正、新しい設定のお試しと差し戻しがあります。実行時間が終わっても自動選択で計測を続けます。
+
+## 構成
+
+| パス | 内容 |
+|---|---|
+| `firmware/main.py` | 本体 (v4)。ボードの `main.py` として置く |
+| `firmware/rrcfg.py` | 遠隔設定の解釈・範囲チェック・お試し/差し戻し・キャリアの一時除外。ハードウェアに触れないので PC でテストできる |
+| `tests/test_rrcfg.py` | `rrcfg.py` の pytest (57 件) |
+| `tools/files_watch.sh` | Harvest Files に新しいログが届くのを待ち、主要な行を表示する |
+| `tools/serial_logger.py` | USB シリアルの出力をタイムスタンプ付きでファイルに残す |
+
+`microcat1` モジュールは、ボードの MicroPython ファームウェアに組み込まれているものを使います (このリポジトリには含めません)。
+
+## 必要なもの
+
+- MicroCat.1U と、その MicroPython ファームウェアの正式版 (import 名が `microcat1` のもの。プレリリース版の `SIM7672` では動きません)
+- SORACOM の SIM と、その SIM が属するグループの設定
+  - Harvest Data: 有効
+  - Harvest Files: 有効 (ログは `/radio-meter/rr/<epoch>.log` に置かれる)
+  - メタデータサービス: 有効 (読み取り専用で十分)
+- PC 側: `mpremote`、`soracom-cli` (ログ確認用)、テスト用に Python 3 と pytest
+
+## 書き込み手順
+
+ウォッチドッグは一度動き出すと止められません。`main.py` は起動直後に 10 秒待ってからウォッチドッグを動かすので、**書き込みはリセット直後の 10 秒間に行います**。
+
+```bash
+mpremote reset; sleep 2; mpremote cp firmware/rrcfg.py :rrcfg.py + cp firmware/main.py :main.py + reset
+```
+
+10 秒を過ぎると、REPL で止めてもウォッチドッグによる再起動がかかります。そのときはもう一度リセットからやり直してください。
+
+ボードに残る状態ファイル:
+
+| ファイル | 内容 |
+|---|---|
+| `cfg.json` | 確定済みの設定 (LKG)、拒否した版、お試し中の印 |
+| `run.json` | いまの予定 (開始時刻・終了時刻・版・巡回順)。再起動後の引き継ぎに使う |
+| `boots.json` | 送信に成功しないまま再起動した回数 (起動時の待ち時間に使う) |
+
+## 動作の確認
+
+ログは枠の終わり (既定で 1 時間ごと) と、起動後の最初の計測のあとに Harvest Files へ届きます。
+
+```bash
+./tools/files_watch.sh $(( ($(date +%s) - 3600) * 1000 ))
+```
+
+主な行の意味:
+
+| 行 | 意味 |
+|---|---|
+| `BOOT rr-meter v4` | 起動 |
+| `SWITCH {...}` | キャリアに登録できた (試行回数・所要秒数・ping) |
+| `HARVEST ... 201` | Harvest Data への送信に成功 |
+| `CONFIG_FETCH ok <crc>` / `missing` | タグの読み取り結果 |
+| `CONFIG {... 'event': ...}` | 設定の受け付け・適用・確定・差し戻しなど |
+| `REBASE` | 予定の作り直し (設定変更・時計のずれ) |
+| `DONE` | 実行時間の終わり。以後は自動選択で計測を続ける |
+| `FATAL` | 想定外の例外。30 秒後に再起動する |
+
+## テスト
+
+```bash
+python3 -m pip install -r requirements-dev.txt
+python3 -m pytest -q tests
+```
+
+## 既知の課題
+
+- **電源を抜いてもお試し中の設定が差し戻される**: お試し中の再起動は、電源断でも「設定のせいで落ちた」とみなして差し戻します。`machine.reset_cause()` で電源断を区別する予定です。
+- **`main()` が長い**: 枠の判定 (成功・失敗・判定不能) が `main()` の中にあり、PC テストが届きません。`rrcfg.py` 側へ移す予定です。
+- **ログの重複**: 同じ版を再度読んだときに `ignore` が 1 回記録されます (動作には影響しません)。
