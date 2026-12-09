@@ -4,7 +4,8 @@
 # v4: remote config from the SIM tag "rr_cfg" (metadata service, read once per upload),
 # trial + rollback of new configs, carrier quarantine, hard rate limits, watchdog,
 # schedule resume after a reset, no default end (measurement never stops on its own).
-# v4.1: sample records carry "type": "sample", and cereg/eci/pci are numbers (flat rows for SQL).
+# v4.1: sample records carry "type": "sample", and cereg/eci/pci are numbers (flat rows for SQL);
+# at boot AT+COPS=0 is sent only when the modem is not already in automatic mode.
 import time
 print("BOOT WAIT 10s (Ctrl-C to stop)")
 time.sleep(10)
@@ -156,6 +157,16 @@ def note_attach():
 def cops_auto(wait_s):
     note_attach()        # counted, never blocked: auto selection is the way back to the network
     at("AT+COPS=0", 180000); return wait_reg(wait_s)[0]
+
+def ensure_auto(wait_s):
+    """Boot: read before set. A modem already in automatic mode keeps its cached network;
+    AT+COPS=0 is sent only when a manual selection (or an unreadable mode) is left over."""
+    mode = (field(at("AT+COPS?"), "+COPS:") or "").split(",")[0].strip()
+    if mode == "0":
+        log("COPS already auto")
+        return wait_reg(wait_s)[0]
+    log("COPS mode", mode or "?", "-> auto")
+    return cops_auto(wait_s)
 
 def vsys():
     a = ADC(Pin(43)); a.read_u16()
@@ -491,7 +502,7 @@ def main():
     log("BOOT rr-meter", VERSION)
     nboot = boot_backoff()
     modem_boot()
-    cops_auto(180)            # auto first: need network time before fixing a carrier
+    ensure_auto(180)          # auto first: need network time before fixing a carrier
     t0 = time.ticks_ms(); last_cops = t0
     while not sync_time():
         if time.ticks_diff(time.ticks_ms(), t0) > 30 * 60 * 1000:

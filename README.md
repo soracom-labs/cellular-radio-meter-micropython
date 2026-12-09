@@ -109,6 +109,7 @@ mpremote reset; sleep 2; mpremote cp firmware/rrcfg.py :rrcfg.py + cp firmware/m
 | 行 | 意味 |
 |---|---|
 | `BOOT rr-meter v4.1` | 起動 |
+| `COPS already auto` / `COPS mode 1 -> auto` | 起動時の網の選び方。自動選択のままなら `AT+COPS=0` を送らない |
 | `SWITCH {...}` | キャリアに登録できた (試行回数・所要秒数・ping) |
 | `HARVEST ... 201` | Harvest Data への送信に成功 |
 | `CONFIG_FETCH ok <crc>` / `missing` | タグの読み取り結果 |
