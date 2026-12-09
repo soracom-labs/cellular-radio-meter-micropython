@@ -1,9 +1,10 @@
-# Carrier round-robin meter (P1, v4). Runs standalone from main.py, with rrcfg.py beside it.
+# Carrier round-robin meter (P1, v4.1). Runs standalone from main.py, with rrcfg.py beside it.
 # Every slot: fix one carrier with AT+COPS=1,2,"PLMN",7 using a tiered backoff, measure every
 # SAMPLE s with AT (PPP down), and at the slot change upload to Harvest Data / Files.
 # v4: remote config from the SIM tag "rr_cfg" (metadata service, read once per upload),
 # trial + rollback of new configs, carrier quarantine, hard rate limits, watchdog,
 # schedule resume after a reset, no default end (measurement never stops on its own).
+# v4.1: sample records carry "type": "sample", and cereg/eci/pci are numbers (flat rows for SQL).
 import time
 print("BOOT WAIT 10s (Ctrl-C to stop)")
 time.sleep(10)
@@ -27,7 +28,7 @@ try:
 except Exception as _ex:      # broken install: keep retrying instead of sitting in the REPL
     print("IMPORT FAIL", repr(_ex)); time.sleep(30); machine.reset()
 
-VERSION = "v4"
+VERSION = "v4.1"
 CFG_FILE = "cfg.json"
 RUN_FILE = "run.json"
 BOOT_FILE = "boots.json"
@@ -160,9 +161,14 @@ def vsys():
     a = ADC(Pin(43)); a.read_u16()
     return round(sum(a.read_u16() for _ in range(8)) / 8 * 3.3 / 65535 * 3, 3)
 
+def num(s):
+    """Integer field of a modem response, or None (keeps the Harvest/SQL column numeric)."""
+    try: return int(s)
+    except Exception: return None
+
 def sample(target):
-    r = {"time": ts(), "target": target}
-    st = reg_state(); r["cereg"] = st
+    r = {"time": ts(), "type": "sample", "target": target}
+    st = reg_state(); r["cereg"] = num(st)
     imsi = ""
     for line in at("AT+CIMI").split("\n"):
         if line.strip().isdigit(): imsi = line.strip()
@@ -186,7 +192,7 @@ def sample(target):
         pass
     cp = (field(at("AT+CPSI?"), "+CPSI:") or "").split(",")
     if len(cp) > 7:
-        r["band"] = cp[6].replace("EUTRAN-BAND", "B"); r["eci"] = cp[4]; r["pci"] = cp[5]
+        r["band"] = cp[6].replace("EUTRAN-BAND", "B"); r["eci"] = num(cp[4]); r["pci"] = num(cp[5])
         r["cpsi_raw"] = ",".join(cp[-4:])
     r["vsys"] = vsys()
     return r

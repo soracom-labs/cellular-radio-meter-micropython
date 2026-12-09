@@ -24,7 +24,7 @@ MicroCat.1U (RP2350B + SIMCom SIM7672JP、MicroPython) で動く LTE の電波�
 
 | パス | 内容 |
 |---|---|
-| `firmware/main.py` | 本体 (v4)。ボードの `main.py` として置く |
+| `firmware/main.py` | 本体 (v4.1)。ボードの `main.py` として置く |
 | `firmware/rrcfg.py` | 遠隔設定の解釈・範囲チェック・お試し/差し戻し・キャリアの一時除外。ハードウェアに触れないので PC でテストできる |
 | `tests/test_rrcfg.py` | `rrcfg.py` の pytest (57 件) |
 | `tools/files_watch.sh` | Harvest Files に新しいログが届くのを待ち、主要な行を表示する |
@@ -36,7 +36,7 @@ MicroCat.1U (RP2350B + SIMCom SIM7672JP、MicroPython) で動く LTE の電波�
 
 - MicroCat.1U と、その MicroPython ファームウェアの正式版 (import 名が `microcat1` のもの。プレリリース版の `SIM7672` では動きません)
 - SORACOM の SIM と、その SIM が属するグループの設定
-  - Harvest Data: 有効
+  - Harvest Data: 有効。一括書き込みを有効にして [データ配列への JSON Pointer] を `/data`、[送信データの時刻をタイムスタンプに利用する] を有効にして [時刻への JSON Pointer] を `/time` (UNIX 時間 (ミリ秒)) にする
   - Harvest Files: 有効 (ログは `/radio-meter/rr/<epoch>.log` に置かれる)
   - メタデータサービス: 有効 (読み取り専用で十分)
 - PC 側: `mpremote`、`soracom-cli` (ログ確認用)、テスト用に Python 3 と pytest
@@ -59,6 +59,30 @@ mpremote reset; sleep 2; mpremote cp firmware/rrcfg.py :rrcfg.py + cp firmware/m
 | `run.json` | いまの予定 (開始時刻・終了時刻・版・巡回順)。再起動後の引き継ぎに使う |
 | `boots.json` | 送信に成功しないまま再起動した回数 (起動時の待ち時間に使う) |
 
+## Harvest Data のレコード
+
+1 回の送信で、計測値とイベントを `{"data": [...]}` の配列にまとめて送ります。どのレコードも `time` (デバイスの時刻、UNIX 時間 (ミリ秒)) と `type` を持ちます。キャリアは列 (`target`) として持ち、1 レコード 1 計測の平たい形にしているので、SQL (SORACOM Query、S3 + Athena など) で `GROUP BY target` のように集計できます。
+
+計測値 (`"type": "sample"`) の例:
+
+```json
+{"time": 1796772584376, "type": "sample", "target": "docomo", "cereg": 5, "imsi4": "0000",
+ "plmn": "44010", "rsrp": -101, "rsrq": -15.0, "rssi": -67,
+ "band": "B28", "eci": 107030036, "pci": 310, "cpsi_raw": "...", "vsys": 4.93}
+```
+
+| キー | 内容 |
+|---|---|
+| `target` | 固定しようとしたキャリア (`kddi` / `docomo` / `softbank`)。自動選択中は `auto` |
+| `cereg` | `AT+CEREG?` の登録状態 (1: 登録済み・ホーム、5: 登録済み・ローミング)。登録していないときは `status: "no_service"` が付き、電波の値は入らない |
+| `plmn` | 登録先の PLMN |
+| `rsrp` / `rsrq` / `rssi` | dBm / dB / dBm。取れなかったときは `null` |
+| `band` / `eci` / `pci` | `AT+CPSI?` から読んだバンド・セル ID・物理セル ID |
+| `vsys` | 電源電圧 (V) |
+| `phase` | `rest` なら再試行の休止中の計測 |
+
+イベントの `type` は `boot` / `config` / `attempt` (登録の試行) / `switch` (キャリアの切り替え結果) / `upload` / `done` です。v4 までの計測値には `type` がなく、`cereg` / `eci` / `pci` は文字列でした。
+
 ## 動作の確認
 
 ログは枠の終わり (既定で 1 時間ごと) と、起動後の最初の計測のあとに Harvest Files へ届きます。
@@ -71,7 +95,7 @@ mpremote reset; sleep 2; mpremote cp firmware/rrcfg.py :rrcfg.py + cp firmware/m
 
 | 行 | 意味 |
 |---|---|
-| `BOOT rr-meter v4` | 起動 |
+| `BOOT rr-meter v4.1` | 起動 |
 | `SWITCH {...}` | キャリアに登録できた (試行回数・所要秒数・ping) |
 | `HARVEST ... 201` | Harvest Data への送信に成功 |
 | `CONFIG_FETCH ok <crc>` / `missing` | タグの読み取り結果 |
