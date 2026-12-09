@@ -59,6 +59,19 @@ mpremote reset; sleep 2; mpremote cp firmware/rrcfg.py :rrcfg.py + cp firmware/m
 | `run.json` | いまの予定 (開始時刻・終了時刻・版・巡回順)。再起動後の引き継ぎに使う |
 | `boots.json` | 送信に成功しないまま再起動した回数 (起動時の待ち時間に使う) |
 
+## 通信先
+
+デバイスが通信する先は、次の 4 つだけです。どれも SORACOM のプラットフォーム内の宛先で、インターネットに出る通信はありません。
+
+| 宛先 | 用途 | タイミング |
+|---|---|---|
+| `harvest.soracom.io` (HTTP POST) | 計測値とイベントを Harvest Data に送る | 枠の終わり |
+| `harvest-files.soracom.io` (HTTP PUT) | テキストログを Harvest Files に送る | 枠の終わり |
+| `metadata.soracom.io` (HTTP GET) | SIM タグ `rr_cfg` を読む | 枠の終わり |
+| `pong.soracom.io` (ICMP、`AT+CPING`) | キャリアを切り替えたあとの疎通確認と往復時間の計測 | 切り替えのたび |
+
+時刻は NTP ではなく、網から届く時刻 (`AT+CCLK?`) を使います。
+
 ## Harvest Data のレコード
 
 1 回の送信で、計測値とイベントを `{"data": [...]}` の配列にまとめて送ります。どのレコードも `time` (デバイスの時刻、UNIX 時間 (ミリ秒)) と `type` を持ちます。キャリアは列 (`target`) として持ち、1 レコード 1 計測の平たい形にしているので、SQL (SORACOM Query、S3 + Athena など) で `GROUP BY target` のように集計できます。
