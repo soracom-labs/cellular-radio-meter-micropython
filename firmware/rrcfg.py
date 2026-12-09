@@ -1,6 +1,6 @@
 # Remote configuration for the carrier round-robin meter (runs on MicroPython and CPython).
 # The config comes from the SIM tag "rr_cfg" via the SORACOM Air metadata service, e.g.
-#   rev=4;slot=60;dur=0;sample=120;car=kddi,docomo,softbank;tiers=8/15/180,8/30/360,8/60/720,5/120/1440;mode=rr
+#   rev=4;slot=60;dur=0;sample=120;car=kddi,docomo,softbank;tiers=8/15/180,8/30/360,8/60/720;mode=rr
 # Nothing here touches hardware: time and outcomes are passed in, so it can be unit-tested on a PC.
 try:
     import binascii
@@ -15,7 +15,7 @@ except Exception:      # port without crc32: a simple FNV-1a is enough to tell c
 CARRIER_PLMN = {"kddi": "44051", "docomo": "44010", "softbank": "44020"}
 KEYS = ("rev", "slot", "dur", "sample", "car", "tiers", "mode")
 DEFAULT_STR = ("rev=0;slot=60;dur=0;sample=120;car=kddi,docomo,softbank;"
-               "tiers=8/15/180,8/30/360,8/60/720,5/120/1440;mode=rr")
+               "tiers=8/15/180,8/30/360,8/60/720;mode=rr")
 
 # Hard limits. They are part of the code on purpose: no tag can loosen them.
 MAX_LEN = 1024
@@ -26,7 +26,7 @@ TIER_COUNT = (1, 4)
 TIER_CNT = (1, 20)
 TIER_INTERVAL = (10, 600)     # >= 3GPP T3411 (10 s)
 TIER_REST = (180, 7200)
-MAX_ATTEMPTS_PER_HOUR = 30
+MAX_ATTEMPTS_PER_HOUR = 40
 QUARANTINE_AFTER = 2          # whole slots in a row that failed on that carrier
 RELEASE_AFTER = 8             # cycles a quarantined carrier sits out before it is tried again
 TRIAL_EXTEND_MAX = 2          # cycles a trial may be extended when some slots could not be judged

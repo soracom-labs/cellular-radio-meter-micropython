@@ -14,9 +14,9 @@ def cfg(s):
 
 
 # ---------------- parse -----------------
-def test_default_parses_and_has_29_attempts():
+def test_default_parses_and_has_37_attempts():
     assert DEFAULT["rev"] == 0
-    assert attempts_first_hour(DEFAULT["tiers"]) == 29
+    assert attempts_first_hour(DEFAULT["tiers"]) == 37
 
 
 def test_good_full():
