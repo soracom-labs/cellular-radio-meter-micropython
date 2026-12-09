@@ -14,7 +14,7 @@ MicroCat.1U (RP2350B + SIMCom SIM7672JP、MicroPython) で動く LTE の電波�
 
 ## できること
 
-- **キャリア巡回**: 1 枠 (既定 60 分) ごとに `AT+COPS=1,2,"<PLMN>",7` でキャリアを固定し、KDDI → docomo → SoftBank の順で回ります。登録に失敗したら段階的な間隔で再試行します (既定: 15 秒 ×8 → 3 分休止 → 30 秒 ×8 → 6 分休止 → 60 秒 ×8 → 12 分休止、以降は 60 秒 ×8 → 12 分休止を繰り返す)。試行間隔には ±10% のジッターを掛け (乱数の種は `os.urandom`)、複数台を同時に動かしても再試行のタイミングがそろわないようにしています。休止時間には掛けません。休止中もモデムが目的のキャリアに登録したらその時点で終え、計測は続けます。
+- **キャリア巡回**: 1 枠 (既定 60 分) ごとに `AT+COPS=1,2,"<PLMN>",7` でキャリアを固定し、KDDI → docomo → SoftBank の順で回ります。登録に失敗したら段階的な間隔で再試行します (既定: 15 秒 ×8 → 3 分休止 → 30 秒 ×8 → 6 分休止 → 60 秒 ×8 → 12 分休止、以降は 60 秒 ×8 → 12 分休止を繰り返す)。試行間隔には ±10% のジッターを掛け (乱数の種は `os.urandom`)、複数台を同時に動かしても再試行のタイミングがそろわないようにしています。休止時間には掛けません。休止に入るときは `AT+COPS=2` で登録をやめ、モデムが自分で再試行を続けないようにします (休止明けの試行で手動指定し直す)。休止中も計測は続けます。
 - **計測**: PPP を切った状態で `AT+CPSI?` などを読み、既定 120 秒ごとに 1 件記録します。
 - **送信**: 枠の終わりにまとめて Harvest Data (計測値・イベント) と Harvest Files (テキストログ) に送ります。
 - **遠隔設定**: SIM タグ `rr_cfg` に書いた設定を、メタデータサービス経由で読み取って反映します。詳しくは [docs/remote-config.md](docs/remote-config.md) を参照してください。
@@ -87,7 +87,7 @@ mpremote reset; sleep 2; mpremote cp firmware/rrcfg.py :rrcfg.py + cp firmware/m
 | キー | 内容 |
 |---|---|
 | `target` | 固定しようとしたキャリア (`kddi` / `docomo` / `softbank`)。自動選択中は `auto` |
-| `cereg` | `AT+CEREG?` の登録状態 (1: 登録済み・ホーム、5: 登録済み・ローミング)。登録していないときは `status: "no_service"` が付き、電波の値は入らない |
+| `cereg` | `AT+CEREG?` の登録状態 (1: 登録済み・ホーム、5: 登録済み・ローミング)。登録していないときは `status: "no_service"` が付き、電波の値は入らない (`AT+CESQ` / `AT+CPSI?` の応答をそのまま `cesq_raw` / `cpsi_raw` に残す) |
 | `plmn` | 登録先の PLMN |
 | `rsrp` / `rsrq` / `rssi` | dBm / dB / dBm。取れなかったときは `null` |
 | `band` / `eci` / `pci` | `AT+CPSI?` から読んだバンド・セル ID・物理セル ID |
@@ -109,7 +109,9 @@ mpremote reset; sleep 2; mpremote cp firmware/rrcfg.py :rrcfg.py + cp firmware/m
 | 行 | 意味 |
 |---|---|
 | `BOOT rr-meter v4.1` | 起動 |
-| `COPS already auto` / `COPS mode 1 -> auto` | 起動時の網の選び方。自動選択のままなら `AT+COPS=0` を送らない |
+| `SIM READY after 0 ms` | 起動時の SIM の状態 (`AT+CPIN?`、最大 10 秒待つ)。READY でなければ登録できない理由の手がかりになる |
+| `PDP kept APN soracom.io` / `PDP fix ...` | 起動時の APN と認証 (`AT+CGDCONT` / `AT+CGAUTH`)。違うとき (他の SIM の設定が残っているなど) だけ、無線を切って書き換える |
+| `COPS already auto` / `COPS mode 1 -> auto` | 自動選択に戻すとき (起動時、送信の非常手段、巡回の終了後)。そのときの `AT+COPS?` と登録状態も出す。すでに自動選択なら `AT+COPS=0` を送らない |
 | `SWITCH {...}` | キャリアに登録できた (試行回数・所要秒数・ping) |
 | `HARVEST ... 201` | Harvest Data への送信に成功 |
 | `CONFIG_FETCH ok <crc>` / `missing` | タグの読み取り結果 |

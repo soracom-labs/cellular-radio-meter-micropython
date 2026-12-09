@@ -5,7 +5,12 @@
 # trial + rollback of new configs, carrier quarantine, hard rate limits, watchdog,
 # schedule resume after a reset, no default end (measurement never stops on its own).
 # v4.1: sample records carry "type": "sample", and cereg/eci/pci are numbers (flat rows for SQL);
-# at boot AT+COPS=0 is sent only when the modem is not already in automatic mode.
+# settings are read before they are set: AT+COPS=0 (boot, upload fallback, auto mode),
+# AT+IFC and the AT+CEREG mode are sent only when the modem holds a different value;
+# boot logs the SIM state (AT+CPIN?) and the registration found before anything is set,
+# and fixes the attach APN/auth (AT+CGDCONT/AT+CGAUTH) only when they differ.
+# A tier rest starts with AT+COPS=2 so the modem stops attaching on its own; no_service samples
+# keep the raw AT+CESQ / AT+CPSI? answers.
 import time
 print("BOOT WAIT 10s (Ctrl-C to stop)")
 time.sleep(10)
@@ -33,7 +38,8 @@ VERSION = "v4.1"
 CFG_FILE = "cfg.json"
 RUN_FILE = "run.json"
 BOOT_FILE = "boots.json"
-OUTCOME_MAX = 90            # an attempt in progress (CEREG 2) is not interrupted for up to this
+OUTCOME_MAX = 120           # an attempt in progress (CEREG 2) is not interrupted for up to this
+                            # (about one 3GPP attach cycle: 5 x T3410 + 4 x T3411), nor past the slot deadline
 JITTER = 0.1
 LOG_MAX_BYTES = 32 * 1024
 BATCH_MAX = 200
@@ -159,14 +165,59 @@ def cops_auto(wait_s):
     at("AT+COPS=0", 180000); return wait_reg(wait_s)[0]
 
 def ensure_auto(wait_s):
-    """Boot: read before set. A modem already in automatic mode keeps its cached network;
-    AT+COPS=0 is sent only when a manual selection (or an unreadable mode) is left over."""
-    mode = (field(at("AT+COPS?"), "+COPS:") or "").split(",")[0].strip()
+    """Read before set. A modem already in automatic mode keeps its cached network;
+    AT+COPS=0 is sent only when a manual selection (or an unreadable mode) is left over.
+    The state found is logged as is (registration and the network the modem is on)."""
+    cops = field(at("AT+COPS?"), "+COPS:") or ""
+    mode = cops.split(",")[0].strip()
+    st = reg_state()
     if mode == "0":
-        log("COPS already auto")
+        log("COPS already auto", cops, "CEREG", st)
         return wait_reg(wait_s)[0]
-    log("COPS mode", mode or "?", "-> auto")
+    log("COPS mode", mode or "?", "-> auto", cops, "CEREG", st)
     return cops_auto(wait_s)
+
+APN, PPP_USER, PPP_KEY = "soracom.io", "sora", "sora"   # CHAP (CGAUTH type 2)
+
+def _cid1(cmd):
+    """The CID 1 line of AT+CGDCONT? / AT+CGAUTH? without its header, or ''."""
+    head = cmd[2:-1] + ": 1,"
+    for line in at(cmd).split("\n"):
+        if line.startswith(head): return line[len(head) - 2:].strip()
+    return ""
+
+def ensure_pdp():
+    """Read before set: the attach APN and its auth, compared the way microcat1 connect()
+    compares them (so connect() finds nothing to change later). A config left by another
+    SIM would otherwise block the attach, and with it network time and the first upload,
+    which is the only other place that fixes it. Written with the radio off, as the
+    library does; nothing is sent when both already match."""
+    ctx = _cid1("AT+CGDCONT?"); f = ctx.split(",")
+    ctx_ok = len(f) > 2 and f[1].strip() == '"IP"' and f[2].strip() == '"%s"' % APN
+    auth = _cid1("AT+CGAUTH?"); a = auth.split(",")
+    auth_ok = (len(a) > 3 and a[1].strip() == "2" and a[2].strip() == '"%s"' % PPP_USER
+               and a[3].strip() == '"%s"' % PPP_KEY)
+    if ctx_ok and auth_ok:
+        log("PDP kept APN", APN); return False
+    log("PDP fix", "ctx" if not ctx_ok else "", "auth" if not auth_ok else "", "was", ctx or "-")
+    note_attach()        # CFUN=1 below attaches again
+    at("AT+CFUN=4", 15000)
+    if not ctx_ok: at('AT+CGDCONT=1,"IP","%s"' % APN)
+    if not auth_ok: at("AT+CGAUTH=1,2,%s,%s" % (PPP_KEY, PPP_USER))   # library order: key, user
+    at("AT+CFUN=1", 15000)
+    wait_sim(10)
+    return True
+
+def wait_sim(timeout_s=10):
+    """Boot diagnostics only (read, never set): SIM state until READY or timeout_s."""
+    t = time.ticks_ms(); st = "?"
+    while True:
+        r = at("AT+CPIN?", 5000)
+        st = field(r, "+CPIN:") or (r.strip().split("\n")[-1][-40:] if r.strip() else "no answer")
+        if st == "READY" or time.ticks_diff(time.ticks_ms(), t) >= timeout_s * 1000: break
+        time.sleep_ms(500)
+    log("SIM", st, "after", time.ticks_diff(time.ticks_ms(), t), "ms")
+    return st
 
 def vsys():
     a = ADC(Pin(43)); a.read_u16()
@@ -185,7 +236,11 @@ def sample(target):
         if line.strip().isdigit(): imsi = line.strip()
     r["imsi4"] = imsi[-4:]
     if st not in ("1", "5"):
-        r["status"] = "no_service"; r["vsys"] = vsys(); return r
+        r["status"] = "no_service"
+        # raw only (kept out of rsrp/band so per-carrier figures stay registered-only)
+        r["cesq_raw"] = field(at("AT+CESQ"), "+CESQ:") or ""
+        r["cpsi_raw"] = (field(at("AT+CPSI?"), "+CPSI:") or "")[:80]
+        r["vsys"] = vsys(); return r
     cops = field(at("AT+COPS?"), "+COPS:") or ""
     p = cops.split(",")
     r["plmn"] = p[2].strip('"') if len(p) > 2 else None
@@ -211,7 +266,7 @@ def sample(target):
 def cereg_full():
     return field(at("AT+CEREG?", 1500), "+CEREG:") or ""
 
-def attempt(plmn, interval, clear):
+def attempt(plmn, interval, clear, deadline):
     """One attach attempt. A rejected tracking area can stay on the UE's forbidden list
     (3GPP TS 24.301), so with clear=True the radio is cycled first to let the modem try it
     again. Returns (result, cereg, ms)."""
@@ -219,8 +274,9 @@ def attempt(plmn, interval, clear):
     t = time.ticks_ms()
     if clear:   # radio off/on only: clears the forbidden-TA list without re-initialising the SIM
         at("AT+CFUN=4", 15000); time.sleep(1); at("AT+CFUN=1", 15000)
-    at("AT+CEREG=3")    # reject cause fields; CFUN/boot may leave it at 0
     pre = cereg_full()  # AT+CEREG? returns the last value: only a change counts as news
+    if pre.split(",")[0].strip() != "3":   # reject cause fields; CFUN/boot may leave it at 0
+        at("AT+CEREG=3"); pre = cereg_full()   # re-read: the format depends on the mode
     at('AT+COPS=1,2,"%s",7' % plmn, 180000)
     res, st, s = "none", "", "?"
     while True:
@@ -232,7 +288,7 @@ def attempt(plmn, interval, clear):
                 res = "reg"; break
             res = "wrong_net"          # still on the previous network: keep waiting
         if s == "3" and len(v) > 2 and v[2].strip() and st != pre: res = "reject"; break
-        if el >= interval * 1000 and (s != "2" or el >= OUTCOME_MAX * 1000): break
+        if el >= interval * 1000 and (s != "2" or el >= OUTCOME_MAX * 1000 or epoch() >= deadline): break
         time.sleep(1)
     if res == "none" and s == "3": res = "stale"    # rejected earlier, nothing new reached the network
     while time.ticks_diff(time.ticks_ms(), t) < interval * 1000 and res != "reg":
@@ -259,12 +315,13 @@ def ping(host="pong.soracom.io", n=3):
     log("PING", host, out)
     return out
 
-def rest_until(end, name, plmn, batch, sample_s):
-    """Rest without attempts. Keeps recording the state; stops early if the modem
-    registers on the requested network by itself."""
+def rest_until(end, name, plmn, batch, sample_s, watch=True):
+    """Rest without attempts. Keeps recording the state. With watch=True it stops early if
+    the modem registers on the requested network by itself; after AT+COPS=2 (tier rest)
+    the modem does not try, so there is nothing to watch."""
     nxt = epoch()
     while epoch() < end:
-        if on_plmn(plmn): return True
+        if watch and on_plmn(plmn): return True
         if epoch() >= nxt:
             r = sample(name); r["phase"] = "rest"; batch.append(r); log("SAMPLE", r)
             nxt = epoch() + sample_s
@@ -288,7 +345,7 @@ def select_carrier(name, plmn, deadline, batch, cfg):
             n += 1
             iv = interval * (1 + JITTER * (2 * random.getrandbits(16) / 65535 - 1))
             iv = min(iv, left - 5)
-            res, st, ms = attempt(plmn, iv, clear)
+            res, st, ms = attempt(plmn, iv, clear, deadline)
             ev = {"time": ts(), "type": "attempt", "target": name, "n": n, "tier": tier + 1,
                   "clear": clear, "interval": round(iv, 1), "result": res, "cereg": st, "ms": ms}
             if res == "reject": ev["ceer"] = (field(at("AT+CEER"), "+CEER:") or "")
@@ -302,8 +359,11 @@ def select_carrier(name, plmn, deadline, batch, cfg):
             # area left from an earlier attach can block registration without a new reject.
             clear = True
         if ok or deadline - epoch() < rrcfg.TIER_INTERVAL[0] + 5: break
-        log("REST", rest, "s after tier", tier + 1)
-        ok = rest_until(min(epoch() + rest, deadline), name, plmn, batch, cfg["sample"])
+        # Deregister for the rest: with a manual selection left the modem keeps attaching on its
+        # own (3GPP timers), which the rest is meant to stop. The next attempt selects again.
+        at("AT+COPS=2", 30000)
+        log("REST", rest, "s after tier", tier + 1, "deregistered (COPS=2)")
+        ok = rest_until(min(epoch() + rest, deadline), name, plmn, batch, cfg["sample"], watch=False)
         tier += 1
     ev = {"time": ts(), "type": "switch", "target": name, "plmn_req": plmn, "registered": ok,
           "attempts": n, "sec": time.ticks_diff(time.ticks_ms(), t) // 1000}
@@ -404,10 +464,10 @@ def upload(batch):
     for fallback in (False, True):
         if not fallback and reg_state() not in ("1", "5"): continue
         if fallback:
-            log("UPLOAD fallback COPS=0"); cops_auto(120)
+            log("UPLOAD fallback to auto"); ensure_auto(120)
         t = time.ticks_ms()
         try:
-            m.connect('soracom.io', 'sora', 'sora', security=microcat1.SEC_CHAP, retries=120)
+            m.connect(APN, PPP_USER, PPP_KEY, security=microcat1.SEC_CHAP, retries=120)
             log("PPP", m.isconnected(), time.ticks_diff(time.ticks_ms(), t), "ms")
             unsent.append({"time": ts(), "type": "upload", "fallback": fallback,
                            "ppp_ms": time.ticks_diff(time.ticks_ms(), t), "free": gc.mem_free()})
@@ -457,9 +517,11 @@ def modem_boot():
     for i in range(40):
         if "OK" in at("AT", 500): break
         time.sleep(1)
-    at("ATE1"); at("AT+IFC=2,2")
+    at("ATE1")
+    ifc = (field(at("AT+IFC?"), "+IFC:") or "").replace(" ", "")
+    if ifc != "2,2": at("AT+IFC=2,2")      # read before set
     FLOW[0] = UART.RTS
-    log("MODEM AT", "OK" in at("AT"), "after", i + 1, at("AT+IFC?").strip().split("\n")[1:2])
+    log("MODEM AT", "OK" in at("AT"), "after", i + 1, "IFC", ifc or "?", "kept" if ifc == "2,2" else "-> 2,2")
 
 class Run:
     """The schedule: slot k of the run starts at start + k*slot and uses rot[k % len(rot)]."""
@@ -502,6 +564,8 @@ def main():
     log("BOOT rr-meter", VERSION)
     nboot = boot_backoff()
     modem_boot()
+    sim = wait_sim(10)        # diagnostics: a SIM that is not ready explains a failed attach
+    ensure_pdp()              # APN/auth left by another SIM would block the attach
     ensure_auto(180)          # auto first: need network time before fixing a carrier
     t0 = time.ticks_ms(); last_cops = t0
     while not sync_time():
@@ -515,7 +579,7 @@ def main():
 
     P = rrcfg.Policy.from_dict(load_json(CFG_FILE) or {})
     batch = [{"time": ts(), "type": "boot", "version": VERSION, "rev": P.cur["rev"],
-              "crc": P.cur["crc"], "boots": nboot}]
+              "crc": P.cur["crc"], "boots": nboot, "sim": sim}]
     log("CONFIG lkg rev", P.cur["rev"], P.cur["crc"], "rejected", sorted(P.rejected))
 
     def cfg_event(kind, **kw):
@@ -618,7 +682,7 @@ def main():
                 prev_name = None; prev_reg = True; prev_counted = True
             next_sample = epoch()
         if mode == "auto" and not auto_set:          # also when run_end falls inside a slot
-            cops_auto(120); auto_set = True; log("AUTO mode")
+            ensure_auto(120); auto_set = True; log("AUTO mode")
         if epoch() >= next_sample:
             r = sample(prev_name if mode == "rr" else "auto"); batch.append(r); log("SAMPLE", r)
             batch = cap_batch(batch)
