@@ -1,4 +1,4 @@
-# Carrier round-robin meter (P1, v4.3). Runs standalone from main.py, with rrcfg.py beside it.
+# Carrier round-robin meter (P1, v4.4). Runs standalone from main.py, with rrcfg.py beside it.
 # Every slot: fix one carrier with AT+COPS=1,2,"PLMN",7 using a tiered backoff, measure every
 # SAMPLE s with AT (PPP down), and at the slot change upload to Harvest Data / Files.
 # v4: remote config from the SIM tag "rr_cfg" (metadata service, read once per upload),
@@ -19,6 +19,11 @@
 # (#11/#14) quarantines that carrier at once; other causes keep the tiered backoff. Registered
 # without an IP address counts as registered (measure on, no re-attach). 0-5 s random delay
 # before the modem is powered at boot.
+# v4.4: data goes to the Unified Endpoint (uni.soracom.io) instead of harvest.soracom.io; the
+# same JSON body, batch write and custom timestamp work there. A 207 reply (another destination
+# on the group failed) is judged by the Harvest Data code inside it (harvest_code()).
+# v4.4: sample records carry "sinr", the <RSSNR> field of AT+CPSI? (serving-cell reference signal
+# SNR; the SIMCom manual gives no unit, the values read as dB). cpsi_raw keeps the raw fields.
 import time
 print("BOOT WAIT 10s (Ctrl-C to stop)")
 time.sleep(10)
@@ -42,7 +47,7 @@ try:
 except Exception as _ex:      # broken install: keep retrying instead of sitting in the REPL
     print("IMPORT FAIL", repr(_ex)); time.sleep(30); machine.reset()
 
-VERSION = "v4.3"
+VERSION = "v4.4"
 CFG_FILE = "cfg.json"
 RUN_FILE = "run.json"
 BOOT_FILE = "boots.json"
@@ -307,6 +312,7 @@ def sample(target):
     cp = (field(at("AT+CPSI?"), "+CPSI:") or "").split(",")
     if len(cp) > 7:
         r["band"] = cp[6].replace("EUTRAN-BAND", "B"); r["eci"] = num(cp[4]); r["pci"] = num(cp[5])
+        r["sinr"] = num(cp[-1])
         r["cpsi_raw"] = ",".join(cp[-4:])
     r["vsys"] = vsys()
     return r
@@ -499,6 +505,23 @@ def fetch_cfg():
     except Exception as e:
         return "exc " + repr(e)[:40], None
 
+def harvest_code(status, body):
+    """HTTP code of the Harvest Data write, as a 3-char string ("" when unknown). Unified
+    Endpoint answers 207 when any destination enabled on the group failed, so a 2xx alone does
+    not mean Harvest Data stored the data; its own code is then in detail.SoracomHarvest. An
+    unknown code keeps the data for the next upload: resending is safe because Harvest Data
+    overwrites a record with the same timestamp."""
+    code = status[9:12] if status.startswith("HTTP/") else ""
+    if code != "207": return code
+    i = body.find('"SoracomHarvest"')
+    if i < 0: return ""
+    j = body.find('"statusCode"', i)
+    if j < 0: return ""
+    j = body.find(":", j) + 1
+    while j < len(body) and body[j] == " ": j += 1
+    c = body[j:j + 3]
+    return c if len(c) == 3 and c.isdigit() else ""
+
 HARVEST_CHUNK = 50
 def _send(batch):
     """Post in chunks. Returns (reachable, unsent). A chunk refused with 4xx is dropped
@@ -507,11 +530,12 @@ def _send(batch):
     for i in range(0, len(batch), HARVEST_CHUNK):
         part = batch[i:i + HARVEST_CHUNK]
         try:
-            st = http("POST", "harvest.soracom.io", "/", json.dumps({"data": part}))
+            st, body, _ = http("POST", "uni.soracom.io", "/", json.dumps({"data": part}),
+                               want_body=True)
         except Exception as e:
-            st = "EXC " + repr(e)[:40]
-        log("HARVEST", st, len(part), "entries")
-        code = st[9:12] if st.startswith("HTTP/") else ""
+            st = "EXC " + repr(e)[:40]; body = ""
+        code = harvest_code(st, body)
+        log("HARVEST", st, len(part), "entries", "harvest=" + (code or "?"))
         if code.startswith("2"): continue
         if code.startswith("4"):
             log("HARVEST_DROP", len(part), "entries refused"); continue
