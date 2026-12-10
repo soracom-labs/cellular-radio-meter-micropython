@@ -1,4 +1,4 @@
-# Carrier round-robin meter (P1, v4.2). Runs standalone from main.py, with rrcfg.py beside it.
+# Carrier round-robin meter (P1, v4.3). Runs standalone from main.py, with rrcfg.py beside it.
 # Every slot: fix one carrier with AT+COPS=1,2,"PLMN",7 using a tiered backoff, measure every
 # SAMPLE s with AT (PPP down), and at the slot change upload to Harvest Data / Files.
 # v4: remote config from the SIM tag "rr_cfg" (metadata service, read once per upload),
@@ -14,6 +14,11 @@
 # v4.2: the AT+CEREG? reply is told apart from unsolicited +CEREG lines read in the same answer
 # (a URC taken as the reply made a finished registration look like no outcome); a poll with no
 # reply line is not an outcome; an attempt in progress waits up to 180 s (the AT+COPS wait).
+# v4.3: reject causes decide what a retry may do: a SIM reject (#3/#6/#7/#8) stops attempts on
+# every carrier for SIM_RECHECK_S, then the SIM is re-initialised and tried once; a PLMN reject
+# (#11/#14) quarantines that carrier at once; other causes keep the tiered backoff. Registered
+# without an IP address counts as registered (measure on, no re-attach). 0-5 s random delay
+# before the modem is powered at boot.
 import time
 print("BOOT WAIT 10s (Ctrl-C to stop)")
 time.sleep(10)
@@ -37,7 +42,7 @@ try:
 except Exception as _ex:      # broken install: keep retrying instead of sitting in the REPL
     print("IMPORT FAIL", repr(_ex)); time.sleep(30); machine.reset()
 
-VERSION = "v4.2"
+VERSION = "v4.3"
 CFG_FILE = "cfg.json"
 RUN_FILE = "run.json"
 BOOT_FILE = "boots.json"
@@ -179,6 +184,33 @@ def note_attach():
 def cops_auto(wait_s):
     note_attach()        # counted, never blocked: auto selection is the way back to the network
     at("AT+COPS=0", 180000); return wait_reg(wait_s)[0]
+
+SIM_HOLD = [0]   # epoch until which a SIM reject holds every attempt (0 = none)
+
+def hold_sim(cause):
+    """A SIM reject: no attach on any carrier until SIM_RECHECK_S (+-JITTER) has passed."""
+    d = int(rrcfg.SIM_RECHECK_S * (1 + JITTER * (2 * random.getrandbits(16) / 65535 - 1)))
+    SIM_HOLD[0] = epoch() + d
+    log("SIM_REJECT cause", cause, "no attempts on any carrier for", d, "s")
+
+def sim_held():
+    """True while a SIM reject holds every attempt. When the hold is over the SIM is
+    re-initialised once (AT+CFUN=0 -> 1, which the modem treats like a power cycle) so that
+    a SIM made active again in the meantime can attach without a visit to the device."""
+    if not SIM_HOLD[0]: return False
+    if epoch() < SIM_HOLD[0]: return True
+    SIM_HOLD[0] = 0
+    log("SIM hold over: re-initialising the SIM to try again")
+    note_attach(); at("AT+CFUN=0", 15000); time.sleep(1); at("AT+CFUN=1", 15000); wait_sim(10)
+    return False
+
+def boot_reject():
+    """EMM cause of a reject left from the attach at boot, or None. Mode 3 is set only when
+    the modem is in another mode (read before set); the cause shows in the reply either way."""
+    st = cereg_full()
+    if st.split(",")[0].strip() != "3":
+        at("AT+CEREG=3"); st = cereg_full()
+    return rrcfg.reject_cause(st)
 
 def ensure_auto(wait_s):
     """Read before set. A modem already in automatic mode keeps its cached network;
@@ -346,10 +378,14 @@ def rest_until(end, name, plmn, batch, sample_s, watch=True):
     return False
 
 def select_carrier(name, plmn, deadline, batch, cfg):
-    """Returns (registered, attempts). Never starts an attempt that cannot finish by the deadline."""
+    """Returns (registered, attempts, stop). Never starts an attempt that cannot finish by the
+    deadline. stop is None, or "plmn" / "sim" when a reject cause says retrying is pointless
+    (this carrier / every carrier). Registered without an IP address still counts as registered:
+    the radio is what is measured, and the bearer is the upload's problem, not the radio's."""
+    if sim_held(): return False, 0, "sim"
     tiers = cfg["tiers"]
-    t = time.ticks_ms(); n = 0; tier = 0; clear = False; ok = False
-    while epoch() < deadline and not ok:
+    t = time.ticks_ms(); n = 0; tier = 0; clear = False; ok = False; stop = None; ip = None
+    while epoch() < deadline and not ok and not stop:
         cnt, interval, rest = tiers[min(tier, len(tiers) - 1)]
         for _ in range(cnt):
             left = deadline - epoch()
@@ -366,16 +402,23 @@ def select_carrier(name, plmn, deadline, batch, cfg):
             ev = {"time": ts(), "type": "attempt", "target": name, "n": n, "tier": tier + 1,
                   "clear": clear, "interval": round(iv, 1), "result": res, "cereg": st, "ms": ms}
             if res == "reject": ev["ceer"] = (field(at("AT+CEER"), "+CEER:") or "")
+            if res in ("reject", "stale"):
+                cause = rrcfg.reject_cause(st); cls = rrcfg.reject_class(cause)
+                ev["cause"] = cause
+                if cls != "retry": ev["stop"] = cls; stop = cls
             batch.append(ev); log("ATTEMPT", ev)
             if res == "reg":
                 ip = wait_ip(30)
-                ev["ip_ok"] = bool(ip)
-                if ip: ok = True; break
-                log("NO_IP after registration")
+                ev["ip_ok"] = bool(ip); ok = True
+                if not ip: log("NO_IP after registration: measuring on, no re-attach this slot")
+                break
+            if stop == "sim": hold_sim(ev["cause"]); break
+            if stop == "plmn":
+                log("PLMN_REJECT cause", ev["cause"], "no more attempts on", name); break
             # Cycle the radio before the next attempt after any failure: a forbidden tracking
             # area left from an earlier attach can block registration without a new reject.
             clear = True
-        if ok or deadline - epoch() < rrcfg.TIER_INTERVAL[0] + 5: break
+        if ok or stop or deadline - epoch() < rrcfg.TIER_INTERVAL[0] + 5: break
         # Deregister for the rest: with a manual selection left the modem keeps attaching on its
         # own (3GPP timers), which the rest is meant to stop. The next attempt selects again.
         at("AT+COPS=2", 30000)
@@ -384,9 +427,11 @@ def select_carrier(name, plmn, deadline, batch, cfg):
         tier += 1
     ev = {"time": ts(), "type": "switch", "target": name, "plmn_req": plmn, "registered": ok,
           "attempts": n, "sec": time.ticks_diff(time.ticks_ms(), t) // 1000}
-    if ok: ev.update(ping())
+    if stop: ev["stop"] = stop
+    if ok: ev["ip"] = bool(ip)
+    if ok and ip: ev.update(ping())
     batch.append(ev); log("SWITCH", ev)
-    return ok, n
+    return ok, n, stop
 
 def http(method, host, path, body=None, ctype="application/json", want_body=False, cap=2048):
     ai = socket.getaddrinfo(host, 80)[0][-1]
@@ -478,6 +523,9 @@ def upload(batch):
     whatever the config, every slot ends with an upload attempt. A failed batch is kept
     (capped) for the next upload."""
     fetched = ("skipped", None); ok = False; ok_car = False; unsent = batch
+    if sim_held():       # no network will take the SIM: keep the data for after the hold
+        log("UPLOAD skipped: SIM rejected, hold until", SIM_HOLD[0])
+        return ok, ok_car, fetched, cap_batch(unsent)
     for fallback in (False, True):
         if not fallback and reg_state() not in ("1", "5"): continue
         if fallback:
@@ -577,6 +625,8 @@ def boot_backoff():
     return n
 
 def main():
+    d = random.getrandbits(16) % 5001   # 0-5 s: devices powered up together do not attach together
+    log("BOOT jitter", d, "ms"); time.sleep_ms(d)
     modem_init()
     log("BOOT rr-meter", VERSION)
     nboot = boot_backoff()
@@ -584,11 +634,16 @@ def main():
     sim = wait_sim(10)        # diagnostics: a SIM that is not ready explains a failed attach
     ensure_pdp()              # APN/auth left by another SIM would block the attach
     ensure_auto(180)          # auto first: need network time before fixing a carrier
-    t0 = time.ticks_ms(); last_cops = t0
+    t0 = time.ticks_ms(); last_cops = t0; limit_s = 30 * 60; sim_rej = None
     while not sync_time():
-        if time.ticks_diff(time.ticks_ms(), t0) > 30 * 60 * 1000:
-            log("NO_TIME for 30 min, reset"); time.sleep(5); machine.reset()
-        if time.ticks_diff(time.ticks_ms(), last_cops) > 5 * 60 * 1000:
+        if sim_rej is None:   # a SIM reject: no reselection, and the reset (SIM re-init) waits longer
+            c = boot_reject()
+            if rrcfg.reject_class(c) == "sim":
+                sim_rej = c; limit_s = rrcfg.SIM_RECHECK_S
+                log("SIM_REJECT cause", c, "at boot: no reselection, reset in", limit_s, "s")
+        if time.ticks_diff(time.ticks_ms(), t0) > limit_s * 1000:
+            log("NO_TIME for", limit_s, "s, reset"); time.sleep(5); machine.reset()
+        if sim_rej is None and time.ticks_diff(time.ticks_ms(), last_cops) > 5 * 60 * 1000:
             cops_auto(120); last_cops = time.ticks_ms()
         time.sleep(5)
     log("TIME synced", epoch())
@@ -646,6 +701,10 @@ def main():
         if evs: save_json(CFG_FILE, P.to_dict())       # also marks a trial in progress
         return changed, any(ev[0] in ("apply", "rollback") for ev in evs)
 
+    def quarantine_now(name):
+        """A PLMN reject: the carrier leaves the rotation from the next cycle (released later)."""
+        for ev in P.quarantine_now(name): cfg_event(ev[0], carrier=ev[1])
+
     cur = None; prev_name = None; prev_reg = False; prev_counted = False
     first_upload = True; done_logged = False; auto_set = False
     next_sample = epoch()
@@ -691,23 +750,28 @@ def main():
             if mode == "rr":
                 prev_name = R.rot[k % len(R.rot)]
                 partial = epoch() - (R.start + k * R.slot_s) > R.slot_s // 2
-                prev_reg, nat = select_carrier(prev_name, rrcfg.CARRIER_PLMN[prev_name],
-                                               R.deadline(k), batch, R.cfg)
-                prev_counted = (nat > 0 or prev_reg) and not partial
+                prev_reg, nat, stop = select_carrier(prev_name, rrcfg.CARRIER_PLMN[prev_name],
+                                                     R.deadline(k), batch, R.cfg)
+                if stop == "plmn": quarantine_now(prev_name)
+                # a SIM reject says nothing about the carrier or the config: the slot is unknown
+                prev_counted = (nat > 0 or prev_reg) and not partial and stop != "sim"
                 auto_set = False
             else:
                 prev_name = None; prev_reg = True; prev_counted = True
             next_sample = epoch()
-        if mode == "auto" and not auto_set:          # also when run_end falls inside a slot
+        if mode == "auto" and not auto_set and not sim_held():   # also when run_end falls inside a slot
             ensure_auto(120); auto_set = True; log("AUTO mode")
         if epoch() >= next_sample:
             r = sample(prev_name if mode == "rr" else "auto"); batch.append(r); log("SAMPLE", r)
             batch = cap_batch(batch)
-            if (r.get("status") == "no_service" and mode == "rr"
+            if (r.get("status") == "no_service" and mode == "rr" and not SIM_HOLD[0]
+                    and prev_name not in P.quarantined
                     and R.deadline(k) - epoch() >= rrcfg.TIER_INTERVAL[0] + 5):
-                rr, nat = select_carrier(prev_name, rrcfg.CARRIER_PLMN[prev_name],
-                                         R.deadline(k), batch, R.cfg)
+                rr, nat, stop = select_carrier(prev_name, rrcfg.CARRIER_PLMN[prev_name],
+                                               R.deadline(k), batch, R.cfg)
                 prev_reg = rr or prev_reg
+                if stop == "plmn": quarantine_now(prev_name)
+                if stop == "sim": prev_counted = False
             next_sample += R.cfg["sample"]
             if next_sample < epoch(): next_sample = epoch() + R.cfg["sample"]
             if first_upload:

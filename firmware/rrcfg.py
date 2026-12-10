@@ -30,6 +30,39 @@ MAX_ATTEMPTS_PER_HOUR = 40
 QUARANTINE_AFTER = 2          # whole slots in a row that failed on that carrier
 RELEASE_AFTER = 8             # cycles a quarantined carrier sits out before it is tried again
 TRIAL_EXTEND_MAX = 2          # cycles a trial may be extended when some slots could not be judged
+SIM_RECHECK_S = 6 * 3600      # after a SIM reject: wait this long, then re-initialise the SIM and try once
+
+# EMM reject causes (3GPP TS 24.301 Annex A) sorted by what a retry can achieve.
+# SIM: the UE treats the USIM as invalid for EPS until power-off or UICC removal, on every network
+# (#3 illegal UE, #6 illegal ME, #7 EPS services not allowed, #8 EPS and non-EPS not allowed).
+# PLMN: this network will not take the subscriber, other networks may
+# (#11 PLMN not allowed, #14 EPS services not allowed in this PLMN).
+# Everything else (#15 no suitable cells in TA, #12, #13, #22 congestion, ...) may pass on a retry.
+REJECT_SIM = (3, 6, 7, 8)
+REJECT_PLMN = (11, 14)
+
+
+def reject_cause(reply):
+    """EMM cause of an AT+CEREG? reply in mode 3 (n,stat,tac,ci,act,cause_type,cause), or None.
+    Only stat 3 (denied) with cause type 0 (EMM) counts; the TAC may be empty when the modem
+    repeats an earlier reject."""
+    f = [x.strip() for x in (reply or "").split(",")]
+    if len(f) != 7 or f[1] != "3" or f[5] != "0":
+        return None
+    try:
+        return int(f[6])
+    except ValueError:
+        return None
+
+
+def reject_class(cause):
+    """'sim' (stop on every carrier), 'plmn' (skip this carrier) or 'retry' (back off and retry).
+    None (no cause) is 'retry'."""
+    if cause in REJECT_SIM:
+        return "sim"
+    if cause in REJECT_PLMN:
+        return "plmn"
+    return "retry"
 
 
 def crc(s):
@@ -285,6 +318,18 @@ class Policy:
                 self.q_age[carrier] = 0
                 events.append(("quarantine", carrier))
         return events
+
+    def quarantine_now(self, carrier):
+        """The network refused the subscriber on this carrier (not a transient reject): skip it
+        from the next cycle without waiting for QUARANTINE_AFTER failed slots. It comes back after
+        RELEASE_AFTER cycles like any quarantined carrier. During a trial the failed slot rolls
+        the config back instead."""
+        if carrier is None or self.trial or carrier in self.quarantined:
+            return []
+        self.quarantined.add(carrier)
+        self.q_age[carrier] = 0
+        self.streak[carrier] = QUARANTINE_AFTER
+        return [("quarantine", carrier)]
 
     def record_unknown(self, carrier):
         """A slot whose outcome says nothing about the carrier."""

@@ -342,3 +342,49 @@ def test_quarantine_released_after_some_cycles():
             released = True
             assert ch and i == rrcfg.RELEASE_AFTER - 1
     assert released and p.rotation() == ["kddi", "docomo", "softbank"]
+
+
+# ---------------- reject causes -----------------
+@pytest.mark.parametrize("reply,cause", [
+    ("3,3,6322,06F02501,7,0,15", 15),     # new reject with TAC
+    ("3,3,,,,0,15", 15),                  # the modem repeating an earlier reject
+    ("3,3,6320,06E9D704,7,0,7", 7),
+    ("3,5,632C,06612614,7", None),        # registered
+    ("3,2", None),                        # searching
+    ("3,3,6322,06F02501,7,1,15", None),   # cause type 1 is not EMM
+    ("3,3,6322,06F02501,7,0,x", None),
+    ("", None),
+    (None, None),
+])
+def test_reject_cause(reply, cause):
+    assert rrcfg.reject_cause(reply) == cause
+
+
+@pytest.mark.parametrize("cause,cls", [
+    (3, "sim"), (6, "sim"), (7, "sim"), (8, "sim"),
+    (11, "plmn"), (14, "plmn"),
+    (15, "retry"), (12, "retry"), (13, "retry"), (22, "retry"), (None, "retry"),
+])
+def test_reject_class(cause, cls):
+    assert rrcfg.reject_class(cause) == cls
+
+
+def test_quarantine_now_skips_carrier_from_next_cycle_and_releases_later():
+    p = committed()
+    assert p.quarantine_now("softbank") == [("quarantine", "softbank")]
+    assert p.quarantine_now("softbank") == []          # once
+    ev, ch = run_cycle(p, {"softbank": (False, True)})
+    assert ch and p.rotation() == ["kddi", "docomo"]
+    released = False
+    for _ in range(rrcfg.RELEASE_AFTER):
+        ev, ch = run_cycle(p, {})
+        released = released or ("release", "softbank") in ev
+    assert released and p.rotation() == ["kddi", "docomo", "softbank"]
+
+
+def test_quarantine_now_not_during_trial_or_auto():
+    p = Policy()
+    p.offer(cfg(GOOD))
+    p.boundary()
+    assert p.trial and p.quarantine_now("softbank") == []
+    assert committed().quarantine_now(None) == []
