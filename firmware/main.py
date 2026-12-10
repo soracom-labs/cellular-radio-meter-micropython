@@ -1,4 +1,4 @@
-# Carrier round-robin meter (P1, v4.1). Runs standalone from main.py, with rrcfg.py beside it.
+# Carrier round-robin meter (P1, v4.2). Runs standalone from main.py, with rrcfg.py beside it.
 # Every slot: fix one carrier with AT+COPS=1,2,"PLMN",7 using a tiered backoff, measure every
 # SAMPLE s with AT (PPP down), and at the slot change upload to Harvest Data / Files.
 # v4: remote config from the SIM tag "rr_cfg" (metadata service, read once per upload),
@@ -11,6 +11,9 @@
 # and fixes the attach APN/auth (AT+CGDCONT/AT+CGAUTH) only when they differ.
 # A tier rest starts with AT+COPS=2 so the modem stops attaching on its own; no_service samples
 # keep the raw AT+CESQ / AT+CPSI? answers.
+# v4.2: the AT+CEREG? reply is told apart from unsolicited +CEREG lines read in the same answer
+# (a URC taken as the reply made a finished registration look like no outcome); a poll with no
+# reply line is not an outcome; an attempt in progress waits up to 180 s (the AT+COPS wait).
 import time
 print("BOOT WAIT 10s (Ctrl-C to stop)")
 time.sleep(10)
@@ -34,12 +37,13 @@ try:
 except Exception as _ex:      # broken install: keep retrying instead of sitting in the REPL
     print("IMPORT FAIL", repr(_ex)); time.sleep(30); machine.reset()
 
-VERSION = "v4.1"
+VERSION = "v4.2"
 CFG_FILE = "cfg.json"
 RUN_FILE = "run.json"
 BOOT_FILE = "boots.json"
-OUTCOME_MAX = 120           # an attempt in progress (CEREG 2) is not interrupted for up to this
-                            # (about one 3GPP attach cycle: 5 x T3410 + 4 x T3411), nor past the slot deadline
+OUTCOME_MAX = 180           # an attempt in progress (CEREG 2) is not interrupted for up to this
+                            # (beyond one 3GPP attach cycle, 5 x T3410 + 4 x T3411 = 115 s, and equal to
+                            # the AT+COPS wait), nor past the slot deadline
 JITTER = 0.1
 LOG_MAX_BYTES = 32 * 1024
 BATCH_MAX = 200
@@ -112,6 +116,18 @@ def field(resp, head):
         if line.startswith(head): return line[len(head):].strip()
     return None
 
+def cereg_reply(resp):
+    """The reply line of AT+CEREG?, skipping unsolicited +CEREG lines that arrived in the
+    same read. A URC has no leading <n> (one field fewer): taken as the reply, it puts the
+    TAC where the state belongs, and a finished registration looked like no outcome.
+    Reply: n,stat[,tac,ci,act[,cause_type,cause]] = 2, 5 or 7 fields."""
+    rep = None
+    for line in resp.split("\n"):
+        if line.startswith("+CEREG:"):
+            f = line[7:].strip()
+            if f.count(",") in (1, 4, 6): rep = f
+    return rep
+
 def sync_time():
     """Network time from the modem. A plausible year only (the modem's own default clock
     must never be taken). A jump against our running clock is flagged for a schedule rebase."""
@@ -133,7 +149,7 @@ def sync_time():
         return False
 
 def reg_state():
-    st = field(at("AT+CEREG?", 1500), "+CEREG:")
+    st = cereg_full()
     try: return st.split(",")[1]
     except Exception: return "?"
 
@@ -264,7 +280,7 @@ def sample(target):
     return r
 
 def cereg_full():
-    return field(at("AT+CEREG?", 1500), "+CEREG:") or ""
+    return cereg_reply(at("AT+CEREG?", 1500)) or ""
 
 def attempt(plmn, interval, clear, deadline):
     """One attach attempt. A rejected tracking area can stay on the UE's forbidden list
@@ -288,7 +304,8 @@ def attempt(plmn, interval, clear, deadline):
                 res = "reg"; break
             res = "wrong_net"          # still on the previous network: keep waiting
         if s == "3" and len(v) > 2 and v[2].strip() and st != pre: res = "reject"; break
-        if el >= interval * 1000 and (s != "2" or el >= OUTCOME_MAX * 1000 or epoch() >= deadline): break
+        # "?" = no reply line this poll (timeout, garbled read): not an outcome, poll again
+        if el >= interval * 1000 and (s not in ("2", "?") or el >= OUTCOME_MAX * 1000 or epoch() >= deadline): break
         time.sleep(1)
     if res == "none" and s == "3": res = "stale"    # rejected earlier, nothing new reached the network
     while time.ticks_diff(time.ticks_ms(), t) < interval * 1000 and res != "reg":
