@@ -24,6 +24,10 @@
 # on the group failed) is judged by the Harvest Data code inside it (harvest_code()).
 # v4.4: sample records carry "sinr", the <RSSNR> field of AT+CPSI? (serving-cell reference signal
 # SNR; the SIMCom manual gives no unit, the values read as dB). cpsi_raw keeps the raw fields.
+# v4.5: sample records also carry "earfcn", "tac", "dlbw"/"ulbw" (the bandwidth fields of
+# AT+CPSI? as the modem reports them), "rrc" (AT+CSCON?: 0 idle, 1 connected) and "rev" (the
+# config revision the sample was taken under), so samples can be compared per channel and per
+# test condition. parse_cpsi_lte() / parse_cscon() do the parsing.
 import time
 print("BOOT WAIT 10s (Ctrl-C to stop)")
 time.sleep(10)
@@ -47,7 +51,8 @@ try:
 except Exception as _ex:      # broken install: keep retrying instead of sitting in the REPL
     print("IMPORT FAIL", repr(_ex)); time.sleep(30); machine.reset()
 
-VERSION = "v4.4"
+VERSION = "v4.5"
+CUR_REV = [None]   # config rev in force, stamped on samples
 CFG_FILE = "cfg.json"
 RUN_FILE = "run.json"
 BOOT_FILE = "boots.json"
@@ -309,12 +314,37 @@ def sample(target):
         r["rssi"] = -113 + 2 * csq if csq != 99 else None
     except Exception:
         pass
-    cp = (field(at("AT+CPSI?"), "+CPSI:") or "").split(",")
-    if len(cp) > 7:
-        r["band"] = cp[6].replace("EUTRAN-BAND", "B"); r["eci"] = num(cp[4]); r["pci"] = num(cp[5])
-        r["sinr"] = num(cp[-1])
-        r["cpsi_raw"] = ",".join(cp[-4:])
+    r.update(parse_cpsi_lte(field(at("AT+CPSI?"), "+CPSI:") or ""))
+    r["rrc"] = parse_cscon(field(at("AT+CSCON?"), "+CSCON:") or "")
     r["vsys"] = vsys()
+    if CUR_REV[0] is not None: r["rev"] = CUR_REV[0]
+    return r
+
+def parse_cscon(s):
+    """RRC state of an AT+CSCON? reply (3GPP TS 27.007: <n>,<mode>): 0 idle, 1 connected,
+    None when unreadable."""
+    f = [x.strip() for x in s.split(",")]
+    if len(f) < 2 or f[1] not in ("0", "1"):
+        return None
+    return int(f[1])
+
+def parse_cpsi_lte(s):
+    """Serving-cell fields of an LTE AT+CPSI? reply (SIM767XX manual 4.2.6):
+    LTE,<op mode>,<MCC>-<MNC>,<TAC hex>,<SCellID>,<PCellID>,<band>,<earfcn>,<dlbw>,<ulbw>,
+    <RSRQ>,<RSRP>,<RSSI>,<RSSNR>. Numbers stay numbers (None when unreadable or missing); a short
+    reply still gives what it has, and sinr/cpsi_raw need all 14 fields. {} when it is not LTE."""
+    cp = [x.strip() for x in s.split(",")]
+    if len(cp) < 8 or cp[0] != "LTE":
+        return {}
+    def n(i, base=10):
+        if i >= len(cp): return None
+        v = cp[i][2:] if base == 16 and cp[i][:2] in ("0x", "0X") else cp[i]
+        try: return int(v, base)
+        except Exception: return None
+    r = {"band": cp[6].replace("EUTRAN-BAND", "B"), "eci": n(4), "pci": n(5), "earfcn": n(7),
+         "tac": n(3, 16), "dlbw": n(8), "ulbw": n(9)}
+    if len(cp) >= 14:
+        r["sinr"] = n(13); r["cpsi_raw"] = ",".join(cp[10:14])
     return r
 
 def cereg_full():
@@ -734,7 +764,7 @@ def main():
     next_sample = epoch()
 
     while True:
-        hb()
+        hb(); CUR_REV[0] = P.cur["rev"]
         if JUMP[0]:
             d = JUMP[0]; JUMP[0] = 0
             R = new_run(P, epoch() + 5, (R.run_end + d) if R.run_end else 0)  # same end, corrected

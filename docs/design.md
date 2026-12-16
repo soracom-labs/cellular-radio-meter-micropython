@@ -56,7 +56,8 @@
 ```json
 {"time": 1796772584376, "type": "sample", "target": "docomo", "cereg": 5, "imsi4": "0000",
  "plmn": "44010", "rsrp": -101, "rsrq": -15.0, "sinr": -3, "rssi": -67,
- "band": "B28", "eci": 12345678, "pci": 100, "cpsi_raw": "...", "vsys": 4.93}
+ "band": "B28", "eci": 12345678, "pci": 100, "earfcn": 9510, "tac": 25376,
+ "dlbw": 3, "ulbw": 3, "cpsi_raw": "...", "vsys": 4.93, "rrc": 0, "rev": 17}
 ```
 
 | キー | 内容 |
@@ -67,12 +68,16 @@
 | `rsrp` / `rsrq` / `rssi` | dBm / dB / dBm。取れなかったときは `null` |
 | `sinr` | `AT+CPSI?` の `<RSSNR>` (サービングセルの参照信号の SN 比)。マニュアルに単位の記載はなく、dB として扱います。取れなかったときは `null` です。v4.4 より前は `cpsi_raw` の 4 番目の値です |
 | `band` / `eci` / `pci` | `AT+CPSI?` から読んだバンド・セル ID・物理セル ID |
+| `earfcn` / `tac` | `AT+CPSI?` から読んだ下りのチャネル番号 (EARFCN) と、トラッキングエリアコード (16 進を数値にしたもの)。v4.5 から |
+| `dlbw` / `ulbw` | `AT+CPSI?` が報告する下り・上りの帯域幅の値。モジュールが返す番号のままで、MHz への換算はしていません。v4.5 から |
+| `rrc` | `AT+CSCON?` の RRC 状態 (0: 待ち受け中、1: 通信中)。電波の値が待ち受け中と通信中のどちらで測ったものかを分けるのに使います。v4.5 から |
+| `rev` | その計測をしたときに有効だった設定の rev。アンテナや置き場所などの条件ごとに集計するのに使います。v4.5 から |
 | `vsys` | 電源電圧 (V) |
 | `phase` | `rest` なら再試行の休止中の計測 |
 
 **タイムスタンプは単調に増やします。** Harvest Data は、同じリソースから同じタイムスタンプ (ミリ秒) で届いたデータを上書きし、一括書き込みの中で時刻が重なると 1 件しか書き込まれません ([一括書き込みのドキュメント](https://users.soracom.io/ja-jp/docs/harvest/batch-write/))。計測値とイベントを同じミリ秒に作ることがあるため、`time` は直前の値より必ず 1 ミリ秒以上進めています。
 
-イベントの `type` は `boot` / `config` / `attempt` (登録の試行) / `switch` (キャリアの切り替え結果) / `upload` / `done` です。v4.3 から、拒否された `attempt` に拒否理由 `cause` (EMM cause の番号) が付き、試行を打ち切ったときは `attempt` と `switch` に `stop` (`sim` / `plmn`) が付きます。`switch` の `ip` は IP アドレスが付いたかです。v4.4 から、計測値に `sinr` が付きます。v4 までの計測値には `type` がなく、`cereg` / `eci` / `pci` は文字列でした。
+イベントの `type` は `boot` / `config` / `attempt` (登録の試行) / `switch` (キャリアの切り替え結果) / `upload` / `done` です。v4.3 から、拒否された `attempt` に拒否理由 `cause` (EMM cause の番号) が付き、試行を打ち切ったときは `attempt` と `switch` に `stop` (`sim` / `plmn`) が付きます。`switch` の `ip` は IP アドレスが付いたかです。v4.4 から、計測値に `sinr` が付きます。v4.5 から、計測値に `earfcn` / `tac` / `dlbw` / `ulbw` / `rrc` / `rev` が付きます。v4 までの計測値には `type` がなく、`cereg` / `eci` / `pci` は文字列でした。
 
 ## ログの確認 (開発者向け)
 
